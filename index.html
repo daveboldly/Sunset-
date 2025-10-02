@@ -1,0 +1,291 @@
+<!doctype html>
+<html lang="de">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
+  <title>Sunset Spotter – bester Punkt im Radius</title>
+  <link rel="preconnect" href="https://{s}.tile.openstreetmap.org" crossorigin>
+  <link href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" rel="stylesheet" />
+  <style>
+    :root { --bg:#0c0d10; --fg:#f5f7fa; --muted:#a8b0bc; --accent:#ffd166; }
+    html,body{height:100%;margin:0;background:var(--bg);color:var(--fg);font:16px system-ui, -apple-system, Segoe UI, Roboto, "Helvetica Neue", Arial}
+    header{padding:12px 14px;position:sticky;top:0;background:linear-gradient(180deg, rgba(12,13,16,.95), rgba(12,13,16,.6) 70%, rgba(12,13,16,0))}
+    h1{font-size:18px;margin:0 0 6px 0}
+    .controls{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+    .controls > *{font-size:16px}
+    input,button,select{border:1px solid #252a33;background:#11141a;color:var(--fg);padding:10px 12px;border-radius:10px}
+    button{background:var(--accent);color:#111;border:none;font-weight:600}
+    button:disabled{opacity:.6}
+    label{font-size:12px;color:var(--muted);display:block;margin-bottom:6px}
+    .field{display:flex;flex-direction:column}
+    #map{height:55vh;width:100%}
+    .panel{padding:10px 14px}
+    .list-item{border-top:1px solid #222831;padding:10px 0}
+    .badge{display:inline-block;background:#1a1f29;border:1px solid #2a3140;color:var(--muted);padding:2px 8px;border-radius:999px;margin-right:6px;font-size:12px}
+    .score{font-weight:700}
+    .foot{color:var(--muted);font-size:12px;line-height:1.35;padding:10px 14px}
+    .help{font-size:13px;color:var(--muted)}
+    .row{display:flex;gap:10px;align-items:end;flex-wrap:wrap}
+    .grow{flex:1 1 140px}
+    .hint{font-size:12px;color:var(--muted);margin-top:4px}
+    a{color:#9ad1ff;text-decoration:none}
+    .pill{background:#1f2330;color:#cfd6e3;border:1px solid #2b3344;border-radius:999px;padding:4px 8px;font-size:12px}
+  </style>
+</head>
+<body>
+<header>
+  <h1>🌇 Sunset Spotter</h1>
+  <div class="controls">
+    <div class="field">
+      <label>Datum</label>
+      <input type="date" id="date">
+    </div>
+    <div class="field">
+      <label>Radius (km)</label>
+      <input type="number" id="radius" value="10" min="1" max="200" step="1" inputmode="numeric">
+    </div>
+    <div class="field">
+      <label>&nbsp;</label>
+      <button id="btnFind">Beste Spots finden</button>
+    </div>
+    <div class="field">
+      <label>&nbsp;</label>
+      <button id="btnLocate" title="Auf meinen Standort zentrieren">📍 Mein Standort</button>
+    </div>
+  </div>
+  <div class="help">Tipp: Karte verschieben/zoomen, dann „Beste Spots finden“. Der Kartenmittelpunkt ist dein Startpunkt.</div>
+</header>
+
+<div id="map"></div>
+
+<div class="panel" id="results"></div>
+<div class="foot">
+  Datenquellen: OpenStreetMap/Overpass (Viewpoints/Peaks/Türme), SunCalc (Sonnenstand). Heuristische Bewertung ohne DEM/Viewshed.
+  <div class="hint">⚠️ Sicherheit/Realität checken (Zugänglichkeit, Privatgelände, Naturschutz, Wetter, letzte Meter im Gelände).</div>
+</div>
+
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script src="https://unpkg.com/suncalc@1.9.0/suncalc.js"></script>
+<script>
+  // --- Map init ---
+  const map = L.map('map', { zoomControl:false }).setView([50.9271, 11.5892], 12); // Jena default
+  L.control.zoom({ position:'bottomright' }).addTo(map);
+  const osm = L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+    maxZoom: 18, attribution: '&copy; OpenStreetMap'
+  }).addTo(map);
+
+  let centerMarker = null, radiusCircle = null, spotsLayer = L.layerGroup().addTo(map);
+
+  map.on('moveend', () => {
+    setCenterMarker();
+  });
+
+  function setCenterMarker(){
+    const c = map.getCenter();
+    if (!centerMarker){
+      centerMarker = L.marker(c, { draggable:false }).addTo(map);
+    } else {
+      centerMarker.setLatLng(c);
+    }
+  }
+  setCenterMarker();
+
+  // --- UI elements ---
+  const dateInput = document.getElementById('date');
+  const radiusInput = document.getElementById('radius');
+  const btnFind = document.getElementById('btnFind');
+  const btnLocate = document.getElementById('btnLocate');
+  const resultsDiv = document.getElementById('results');
+
+  // default date = today in local tz
+  dateInput.valueAsDate = new Date();
+
+  btnLocate.onclick = async () => {
+    try{
+      btnLocate.disabled = true;
+      await new Promise((res,rej)=>{
+        navigator.geolocation.getCurrentPosition(pos=>{
+          const {latitude, longitude} = pos.coords;
+          map.setView([latitude, longitude], 13);
+          res();
+        }, err=>rej(err), { enableHighAccuracy:true, timeout:8000, maximumAge:60000 });
+      });
+    } catch(e){
+      alert('Standort nicht verfügbar: ' + e.message);
+    } finally {
+      btnLocate.disabled = false;
+    }
+  };
+
+  btnFind.onclick = async () => {
+    const Rkm = Math.max(1, Math.min(200, Number(radiusInput.value||10)));
+    const center = map.getCenter();
+    drawRadius(center, Rkm);
+    const when = dateInput.value ? new Date(dateInput.value) : new Date();
+    const sun = SunCalc.getTimes(when, center.lat, center.lng);
+    const sunPosAtSet = SunCalc.getPosition(sun.sunset, center.lat, center.lng);
+    // SunCalc azimuth: radians from south, positive westward. Convert to compass bearing (0=N)
+    const sunsetBearing = ((sunPosAtSet.azimuth * 180/Math.PI) + 180 + 180) % 360;
+
+    const features = await fetchOverpass(center, Rkm);
+    const scored = scoreFeatures(features, { center, sunsetBearing });
+
+    renderResults(scored, { center, Rkm, sunsetBearing });
+  };
+
+  function drawRadius(center, Rkm){
+    if (radiusCircle){ radiusCircle.remove(); }
+    radiusCircle = L.circle(center, { radius: Rkm*1000, color:'#ffd166', weight:2, fill:false }).addTo(map);
+  }
+
+  async function fetchOverpass(center, Rkm){
+    // Query viewpoints, peaks, towers within radius
+    const around = `${Math.round(Rkm*1000)},${center.lat},${center.lng}`;
+    const query = `
+      [out:json][timeout:25];
+      (
+        node["tourism"="viewpoint"](around:${around});
+        node["natural"="peak"](around:${around});
+        node["man_made"="tower"](around:${around});
+        way["tourism"="viewpoint"](around:${around});
+        way["man_made"="tower"](around:${around});
+      );
+      out center tags 200;
+    `.trim();
+
+    const url = "https://overpass-api.de/api/interpreter";
+    const res = await fetch(url, { method:'POST', body: query, headers:{'Content-Type':'text/plain'} });
+    if (!res.ok) { throw new Error('Overpass Fehler: ' + res.statusText); }
+    const data = await res.json();
+    // Normalize elements to GeoJSON-ish features
+    const feats = (data.elements||[]).map(el=>{
+      const lat = el.lat || (el.center && el.center.lat);
+      const lon = el.lon || (el.center && el.center.lon);
+      if (lat==null || lon==null) return null;
+      return {
+        id: `${el.type}/${el.id}`,
+        lat, lon,
+        tags: el.tags || {},
+        type: el.type
+      }
+    }).filter(Boolean);
+    return feats;
+  }
+
+  function bearingBetween(a, b){
+    // bearing from a (lat,lon) to b (lat,lon), 0..360
+    const toRad = d=>d*Math.PI/180, toDeg = r=>r*180/Math.PI;
+    const φ1 = toRad(a.lat), φ2 = toRad(b.lat);
+    const Δλ = toRad(b.lng - a.lng);
+    const y = Math.sin(Δλ)*Math.cos(φ2);
+    const x = Math.cos(φ1)*Math.sin(φ2) - Math.sin(φ1)*Math.cos(φ2)*Math.cos(Δλ);
+    return (toDeg(Math.atan2(y,x)) + 360) % 360;
+  }
+
+  function angDiff(a,b){
+    // minimal angle between bearings (deg)
+    const d = Math.abs(a-b) % 360;
+    return d>180 ? 360-d : d;
+  }
+
+  function parseEle(eleTag){
+    if (!eleTag) return null;
+    const m = String(eleTag).match(/(-?\d+(\.\d+)?)/);
+    if (!m) return null;
+    return parseFloat(m[1]);
+  }
+
+  function scoreFeatures(features, ctx){
+    const { center, sunsetBearing } = ctx;
+    // collect max ele among those with ele
+    const eles = features.map(f => parseEle(f.tags.ele)).filter(v=>typeof v==='number');
+    const maxEle = eles.length ? Math.max(...eles) : null;
+
+    const scored = features.map(f=>{
+      const ele = parseEle(f.tags.ele);
+      // Elevation score
+      let s_ele = (maxEle && ele!=null) ? Math.max(0, Math.min(1, ele / maxEle)) : 0.5; // neutral if unknown
+      // Direction score (if a 'direction' tag exists, prefer alignment with sunset azimuth)
+      let s_dir = 0.5;
+      if (f.tags.direction){
+        const dir = parseFloat(String(f.tags.direction).replace('°',''));
+        if (!isNaN(dir)){
+          const diff = angDiff(dir%360, sunsetBearing);
+          s_dir = 1 - Math.min(1, diff/180); // 1 if perfectly aligned, 0 if opposite
+        }
+      }
+      // West bonus: points that lie west of center get a small bump
+      const westBonus = (f.lon < center.lng) ? 0.05 : 0;
+
+      // Composite
+      const score = (0.7*s_ele + 0.25*s_dir + westBonus);
+      return {...f, ele, score};
+    });
+
+    // sort by score desc, then by ele desc
+    scored.sort((a,b)=> (b.score - a.score) || ((b.ele||0)-(a.ele||0)));
+    return scored;
+  }
+
+  function renderResults(list, ctx){
+    const { center, Rkm, sunsetBearing } = ctx;
+    spotsLayer.clearLayers();
+    resultsDiv.innerHTML = '';
+
+    if (!list.length){
+      resultsDiv.innerHTML = '<div>Keine Kandidaten gefunden. Zoome etwas raus oder vergrößere den Radius.</div>';
+      return;
+    }
+
+    // limit rendering to top 50 for performance
+    const top = list.slice(0,50);
+
+    // Draw markers
+    top.forEach((f, idx)=>{
+      const m = L.marker([f.lat, f.lon], {
+        title: (f.tags.name||'Unbenannter Ort')
+      });
+      const name = f.tags.name || (f.tags.natural||f.tags.man_made||f.tags.tourism||'Ort');
+      const dist = map.distance([f.lat,f.lon], [center.lat,center.lng]) / 1000;
+      m.bindPopup(`
+        <b>${idx+1}. ${name}</b><br/>
+        <span class="pill">Score: ${(f.score*100).toFixed(0)}/100</span>
+        ${f.ele!=null ? `<span class="pill">${f.ele} m</span>`:''}
+        <div class="hint">${dist.toFixed(1)} km vom Zentrum</div>
+        <div class="hint">ID: ${f.id}</div>
+      `);
+      m.addTo(spotsLayer);
+    });
+
+    // List
+    const sunsetCard = `
+      <div class="list-item">
+        <div><span class="badge">Azimut Sonnenuntergang</span> <b>${sunsetBearing.toFixed(0)}°</b></div>
+        <div class="hint">Faustregel: West-Nordwest im Sommer, West-Südwest im Winter (Nordhalbkugel).</div>
+      </div>
+    `;
+    resultsDiv.insertAdjacentHTML('beforeend', sunsetCard);
+
+    top.slice(0,15).forEach((f, idx)=>{
+      const name = f.tags.name || (f.tags.natural||f.tags.man_made||f.tags.tourism||'Ort');
+      const dist = map.distance([f.lat,f.lon], [center.lat,center.lng]) / 1000;
+      const osmLink = `https://www.openstreetmap.org/${f.id}`;
+      const item = `
+        <div class="list-item">
+          <div><span class="score">${idx+1}.</span> <b>${name}</b></div>
+          <div>
+            <span class="badge">Score ${(f.score*100).toFixed(0)}/100</span>
+            ${f.ele!=null ? `<span class="badge">${f.ele} m</span>`:''}
+            <span class="badge">${dist.toFixed(1)} km</span>
+            <a class="badge" href="${osmLink}" target="_blank" rel="noopener">OSM</a>
+          </div>
+          ${f.tags.direction ? `<div class="hint">Ausrichtung: ${f.tags.direction}°</div>`:''}
+          ${f.tags.access ? `<div class="hint">Zugang: ${f.tags.access}</div>`:''}
+        </div>
+      `;
+      resultsDiv.insertAdjacentHTML('beforeend', item);
+    });
+  }
+</script>
+</body>
+</html>
