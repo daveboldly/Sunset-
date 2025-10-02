@@ -195,37 +195,78 @@
     return parseFloat(m[1]);
   }
 
-  function scoreFeatures(features, ctx){
-    const { center, sunsetBearing } = ctx;
-    // collect max ele among those with ele
-    const eles = features.map(f => parseEle(f.tags.ele)).filter(v=>typeof v==='number');
-    const maxEle = eles.length ? Math.max(...eles) : null;
+  async function scoreFeatures(features, ctx){
+  const { center, sunsetBearing, sunsetTime } = ctx;
+  const eles = features.map(f => parseEle(f.tags.ele)).filter(v=>typeof v==='number');
+  const maxEle = eles.length ? Math.max(...eles) : null;
 
-    const scored = features.map(f=>{
-      const ele = parseEle(f.tags.ele);
-      // Elevation score
-      let s_ele = (maxEle && ele!=null) ? Math.max(0, Math.min(1, ele / maxEle)) : 0.5; // neutral if unknown
-      // Direction score (if a 'direction' tag exists, prefer alignment with sunset azimuth)
-      let s_dir = 0.5;
-      if (f.tags.direction){
-        const dir = parseFloat(String(f.tags.direction).replace('°',''));
-        if (!isNaN(dir)){
-          const diff = angDiff(dir%360, sunsetBearing);
-          s_dir = 1 - Math.min(1, diff/180); // 1 if perfectly aligned, 0 if opposite
-        }
+  const scored = [];
+  for (let f of features){
+    const ele = parseEle(f.tags.ele);
+    let s_ele = (maxEle && ele!=null) ? Math.max(0, Math.min(1, ele / maxEle)) : 0.5;
+    let s_dir = 0.5;
+
+    // Richtungstag?
+    if (f.tags.direction){
+      const dir = parseFloat(String(f.tags.direction).replace('°',''));
+      if (!isNaN(dir)){
+        const diff = angDiff(dir%360, sunsetBearing);
+        s_dir = 1 - Math.min(1, diff/180);
       }
-      // West bonus: points that lie west of center get a small bump
-      const westBonus = (f.lon < center.lng) ? 0.05 : 0;
+    }
 
-      // Composite
-      const score = (0.7*s_ele + 0.25*s_dir + westBonus);
-      return {...f, ele, score};
-    });
-
-    // sort by score desc, then by ele desc
-    scored.sort((a,b)=> (b.score - a.score) || ((b.ele||0)-(a.ele||0)));
-    return scored;
+    // --- Viewshed Bonus ---
+    let s_view = await checkViewshed(f, sunsetBearing, ele||0, sunsetTime);
+    
+    // Gewichtung
+    const score = (0.5*s_ele + 0.25*s_dir + 0.25*s_view);
+    scored.push({...f, ele, score});
   }
+
+  scored.sort((a,b)=> (b.score - a.score));
+  return scored;
+}
+
+async function checkViewshed(f, bearing, ele, sunsetTime){
+  // Sample 10 Punkte in Richtung bearing
+  const samples = [];
+  const step = 1000; // 1 km
+  for (let i=1;i<=10;i++){
+    const p = destPoint(f.lat, f.lon, bearing, step*i);
+    samples.push(p);
+  }
+  const locs = samples.map(p=>`${p.lat},${p.lon}`).join('|');
+  const url = `https://api.opentopodata.org/v1/srtm90m?locations=${locs}`;
+  try{
+    const res = await fetch(url);
+    const data = await res.json();
+    if (!data.results) return 0.5;
+    let maxAngle = -90;
+    for (let i=0;i<data.results.length;i++){
+      const h = data.results[i].elevation;
+      const d = step*(i+1);
+      const angle = Math.atan2(h - ele, d) * 180/Math.PI;
+      if (angle>maxAngle) maxAngle = angle;
+    }
+    const sunAlt = SunCalc.getPosition(sunsetTime, f.lat, f.lon).altitude * 180/Math.PI;
+    return (sunAlt > maxAngle) ? 1 : 0; // 1 = freie Sicht, 0 = verdeckt
+  }catch(e){
+    console.error(e);
+    return 0.5; // neutral bei Fehler
+  }
+}
+
+function destPoint(lat, lon, bearingDeg, distM){
+  const R = 6371000;
+  const brng = bearingDeg * Math.PI/180;
+  const φ1 = lat * Math.PI/180;
+  const λ1 = lon * Math.PI/180;
+  const φ2 = Math.asin( Math.sin(φ1)*Math.cos(distM/R) +
+                        Math.cos(φ1)*Math.sin(distM/R)*Math.cos(brng) );
+  const λ2 = λ1 + Math.atan2(Math.sin(brng)*Math.sin(distM/R)*Math.cos(φ1),
+                             Math.cos(distM/R)-Math.sin(φ1)*Math.sin(φ2));
+  return { lat: φ2*180/Math.PI, lon: λ2*180/Math.PI };
+}
 
   function renderResults(list, ctx){
     const { center, Rkm, sunsetBearing } = ctx;
